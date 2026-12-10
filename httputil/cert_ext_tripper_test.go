@@ -47,6 +47,60 @@ func TestClient(t *testing.T) {
 	}
 }
 
+// TestIPSANMismatch ensures that when connecting to an IP address, a
+// certificate chaining to a trusted root but lacking a matching IP SAN is
+// rejected.
+func TestIPSANMismatch(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate private key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		Subject:      pkix.Name{CommonName: "wrong identity"},
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-5 * time.Minute),
+		NotAfter:     time.Now().Add(10 * time.Minute),
+		KeyUsage:     x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"evil.example.com"},
+		IPAddresses:  []net.IP{net.IPv4(10, 0, 0, 1)},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	if err != nil {
+		t.Fatalf("failed to create certificate: %v", err)
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	srv.StartTLS()
+	defer srv.Close()
+
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("failed to parse certificate: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+
+	rt, err := NewIgnoreUnhandledExtensionsRoundTripper(&http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: pool},
+	}, []asn1.ObjectIdentifier{inhibitAnyPolicyExt})
+	if err != nil {
+		t.Fatalf("error instantiating round tripper: %v", err)
+	}
+
+	// srv.URL is https://127.0.0.1:<port>, which is not in the cert's SANs.
+	_, err = (&http.Client{Transport: rt}).Get(srv.URL)
+	if err == nil {
+		t.Fatal("expected certificate verification error for IP not in SANs, got nil")
+	}
+	if !strings.Contains(err.Error(), "x509:") {
+		t.Fatalf("expected x509 verification error, got: %v", err)
+	}
+}
+
 func runOverrideTests(host string, t *testing.T, srv *httptest.Server) {
 	tests := []struct {
 		name         string
@@ -175,7 +229,7 @@ func getSelfSignedRoot(t *testing.T, withUnsupportedExts bool) tls.Certificate {
 		NotAfter:     time.Now().Add(10 * time.Minute),
 		KeyUsage:     x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature | x509.KeyUsageCRLSign,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
 	}
 	if withUnsupportedExts {
 		caTemplate.ExtraExtensions = []pkix.Extension{polConstraint, inhibitExt}

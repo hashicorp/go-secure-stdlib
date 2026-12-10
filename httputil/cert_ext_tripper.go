@@ -60,25 +60,30 @@ func (i *ignoreExtensionsRoundTripper) RoundTrip(request *http.Request) (*http.R
 	}
 
 	// Domain may be an IP address, in which case we shouldn't set ServerName
-	var ipBased bool
+	// (it is never sent as SNI) but must still verify the IP against the
+	// certificate's IP SANs.
+	var ipHost string
 	if addr := net.ParseIP(domain); addr == nil {
 		tlsConfig.ServerName = domain
 	} else {
-		ipBased = true
+		ipHost = domain
 	}
 
 	tlsConfig.InsecureSkipVerify = true
-	connectionVerifier := i.customVerifyConnection(tlsConfig, ipBased)
+	connectionVerifier := i.customVerifyConnection(tlsConfig, ipHost)
 	tlsConfig.VerifyConnection = connectionVerifier
 
 	perReqTransport.TLSClientConfig = tlsConfig
 	return perReqTransport.RoundTrip(request)
 }
 
-func (i *ignoreExtensionsRoundTripper) customVerifyConnection(tc *tls.Config, ipBased bool) func(tls.ConnectionState) error {
+// customVerifyConnection returns a VerifyConnection callback. ipHost is the
+// request host when it is an IP address, otherwise it is empty.
+func (i *ignoreExtensionsRoundTripper) customVerifyConnection(tc *tls.Config, ipHost string) func(tls.ConnectionState) error {
 	return func(cs tls.ConnectionState) error {
 		certs := cs.PeerCertificates
 
+		ipBased := ipHost != ""
 		serverName := cs.ServerName
 		if cs.ServerName == "" && !ipBased {
 			if tc.ServerName == "" {
@@ -87,6 +92,11 @@ func (i *ignoreExtensionsRoundTripper) customVerifyConnection(tc *tls.Config, ip
 			serverName = tc.ServerName
 		} else if cs.ServerName != tc.ServerName {
 			return fmt.Errorf("connection state server name (%s) does not match requested (%s)", cs.ServerName, tc.ServerName)
+		}
+		if ipBased {
+			// An empty DNSName makes x509 skip name verification entirely, so
+			// verify the IP literal against the certificate's IP SANs.
+			serverName = ipHost
 		}
 
 		for _, cert := range certs {
