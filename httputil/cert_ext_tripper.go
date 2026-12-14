@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"strings"
 )
 
 type ignoreExtensionsRoundTripper struct {
@@ -42,14 +41,7 @@ func NewIgnoreUnhandledExtensionsRoundTripper(base http.RoundTripper, extsToIgno
 }
 
 func (i *ignoreExtensionsRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
-	domain, _, err := net.SplitHostPort(request.URL.Host)
-	if err != nil {
-		if strings.Contains(err.Error(), "missing port") {
-			domain = request.URL.Host
-		} else {
-			return nil, fmt.Errorf("error splitting host/port: %w", err)
-		}
-	}
+	domain := request.URL.Hostname()
 
 	var tlsConfig *tls.Config
 	perReqTransport := i.base.Clone()
@@ -68,14 +60,14 @@ func (i *ignoreExtensionsRoundTripper) RoundTrip(request *http.Request) (*http.R
 	}
 
 	tlsConfig.InsecureSkipVerify = true
-	connectionVerifier := i.customVerifyConnection(tlsConfig, ipBased)
+	connectionVerifier := i.customVerifyConnection(tlsConfig, ipBased, domain)
 	tlsConfig.VerifyConnection = connectionVerifier
 
 	perReqTransport.TLSClientConfig = tlsConfig
 	return perReqTransport.RoundTrip(request)
 }
 
-func (i *ignoreExtensionsRoundTripper) customVerifyConnection(tc *tls.Config, ipBased bool) func(tls.ConnectionState) error {
+func (i *ignoreExtensionsRoundTripper) customVerifyConnection(tc *tls.Config, ipBased bool, host string) func(tls.ConnectionState) error {
 	return func(cs tls.ConnectionState) error {
 		certs := cs.PeerCertificates
 
@@ -87,6 +79,15 @@ func (i *ignoreExtensionsRoundTripper) customVerifyConnection(tc *tls.Config, ip
 			serverName = tc.ServerName
 		} else if cs.ServerName != tc.ServerName {
 			return fmt.Errorf("connection state server name (%s) does not match requested (%s)", cs.ServerName, tc.ServerName)
+		}
+
+		// IPs are not sent as SNI, so cs.ServerName is empty for them. Verify against the dialed host
+		// instead, otherwise x509 skips the IP SAN check.
+		if serverName == "" {
+			serverName = host
+		}
+		if serverName == "" {
+			return errors.New("no server name available for certificate verification")
 		}
 
 		for _, cert := range certs {
