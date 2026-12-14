@@ -28,6 +28,7 @@ var (
 	policyConstraintExt = asn1.ObjectIdentifier{2, 5, 29, 36}
 )
 
+// TestClientIPTargetIdentity verifies mismatched IP SAN rejection and explicit ServerName behavior for IP URLs.
 func TestClientIPTargetIdentity(t *testing.T) {
 	tests := []struct {
 		name       string
