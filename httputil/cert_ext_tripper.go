@@ -41,6 +41,7 @@ func NewIgnoreUnhandledExtensionsRoundTripper(base http.RoundTripper, extsToIgno
 }
 
 func (i *ignoreExtensionsRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	// Hostname removes the port and IPv6 brackets, including when no port is set.
 	domain := request.URL.Hostname()
 
 	var tlsConfig *tls.Config
@@ -51,26 +52,27 @@ func (i *ignoreExtensionsRoundTripper) RoundTrip(request *http.Request) (*http.R
 		tlsConfig = &tls.Config{}
 	}
 
-	// Domain may be an IP address, in which case we shouldn't set ServerName
-	var ipBased bool
+	// IP addresses are not sent as SNI, but still need to be verified against the certificate.
+	var ipHost string
 	if addr := net.ParseIP(domain); addr == nil {
 		tlsConfig.ServerName = domain
 	} else {
-		ipBased = true
+		ipHost = domain
 	}
 
 	tlsConfig.InsecureSkipVerify = true
-	connectionVerifier := i.customVerifyConnection(tlsConfig, ipBased, domain)
+	connectionVerifier := i.customVerifyConnection(tlsConfig, ipHost)
 	tlsConfig.VerifyConnection = connectionVerifier
 
 	perReqTransport.TLSClientConfig = tlsConfig
 	return perReqTransport.RoundTrip(request)
 }
 
-func (i *ignoreExtensionsRoundTripper) customVerifyConnection(tc *tls.Config, ipBased bool, host string) func(tls.ConnectionState) error {
+func (i *ignoreExtensionsRoundTripper) customVerifyConnection(tc *tls.Config, ipHost string) func(tls.ConnectionState) error {
 	return func(cs tls.ConnectionState) error {
 		certs := cs.PeerCertificates
 
+		ipBased := ipHost != ""
 		serverName := cs.ServerName
 		if cs.ServerName == "" && !ipBased {
 			if tc.ServerName == "" {
@@ -81,13 +83,9 @@ func (i *ignoreExtensionsRoundTripper) customVerifyConnection(tc *tls.Config, ip
 			return fmt.Errorf("connection state server name (%s) does not match requested (%s)", cs.ServerName, tc.ServerName)
 		}
 
-		// IPs are not sent as SNI, so cs.ServerName is empty for them. Verify against the dialed host
-		// instead, otherwise x509 skips the IP SAN check.
-		if serverName == "" {
-			serverName = host
-		}
-		if serverName == "" {
-			return errors.New("no server name available for certificate verification")
+		// Keep an explicit ServerName override; otherwise verify the IP because it is not sent as SNI.
+		if ipBased && serverName == "" {
+			serverName = ipHost
 		}
 
 		for _, cert := range certs {

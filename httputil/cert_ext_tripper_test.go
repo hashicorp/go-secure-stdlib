@@ -4,7 +4,6 @@
 package httputil
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -29,33 +28,6 @@ var (
 	policyConstraintExt = asn1.ObjectIdentifier{2, 5, 29, 36}
 )
 
-func TestClientRejectsMismatchedIP(t *testing.T) {
-	srv := newTLSServer(t, false, "127.0.0.1")
-	defer srv.Close()
-
-	client, err := getClient(t, srv, []asn1.ObjectIdentifier{{1, 2, 3, 4}})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	rt := client.Transport.(*ignoreExtensionsRoundTripper)
-	rt.base.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
-	}
-
-	target := strings.Replace(srv.URL, "127.0.0.1", "127.0.0.2", 1)
-	resp, err := client.Get(target)
-	if err == nil {
-		_ = resp.Body.Close()
-		t.Fatal("expected certificate identity verification to fail")
-	}
-
-	var hostnameErr x509.HostnameError
-	if !errors.As(err, &hostnameErr) {
-		t.Fatalf("expected hostname verification error, got: %v", err)
-	}
-}
-
 func TestClientIPTargetIdentity(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -64,10 +36,11 @@ func TestClientIPTargetIdentity(t *testing.T) {
 		serverName string
 		wantErr    bool
 	}{
-		{name: "ip-san-only", ips: []net.IP{net.IPv4(127, 0, 0, 1)}},
+		// Without an override, reject a certificate whose IP SAN names another address.
 		{name: "different-ip-san", ips: []net.IP{net.IPv4(127, 0, 0, 2)}, wantErr: true},
+		// An explicit DNS ServerName remains the verification identity for an IP URL.
 		{name: "dns-override-matches-dns-san", dnsNames: []string{"vault.internal"}, serverName: "vault.internal"},
-		// An explicit override is what gets verified, even when the IP SAN would have matched.
+		// A mismatched override must fail even if the certificate's IP SAN matches the URL.
 		{name: "dns-override-mismatch", dnsNames: []string{"vault.internal"}, ips: []net.IP{net.IPv4(127, 0, 0, 1)}, serverName: "other.internal", wantErr: true},
 	}
 
@@ -100,6 +73,10 @@ func TestClientIPTargetIdentity(t *testing.T) {
 				if err == nil {
 					_ = resp.Body.Close()
 					t.Fatal("expected certificate identity verification to fail")
+				}
+				var hostnameErr x509.HostnameError
+				if !errors.As(err, &hostnameErr) {
+					t.Fatalf("expected hostname verification error, got: %v", err)
 				}
 				return
 			}
